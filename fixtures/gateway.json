@@ -1,0 +1,16 @@
+{
+  "listenPort": 18080,
+  "maxProcesses": 6,
+  "defaultVersion": "v1",
+  "replicas": [
+    { "id": "r1", "groups": ["api", "web"], "version": "v1", "serviceName": "gateway-api-1" },
+    { "id": "r2", "groups": ["api"], "version": "v1", "serviceName": "gateway-api-2" },
+    { "id": "r3", "groups": ["api", "web"], "version": "v1", "serviceName": "gateway-api-3" },
+    { "id": "r4", "groups": ["web"], "version": "v1", "serviceName": "gateway-web-4" }
+  ],
+  "timing": {
+    "startDelayMs": 80,
+    "drainDelayMs": 150,
+    "readyTimeoutMs": 4000
+  }
+}

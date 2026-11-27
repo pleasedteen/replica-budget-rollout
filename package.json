@@ -1,0 +1,18 @@
+{
+  "name": "local-gateway-release",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local gateway config release tool with replicas, batches, pause/resume/rollback and crash takeover",
+  "type": "commonjs",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && NODE_NO_WARNINGS=1 node dist/test/run.js",
+    "gateway": "NODE_NO_WARNINGS=1 node dist/gateway.js",
+    "cli": "NODE_NO_WARNINGS=1 node dist/cli.js",
+    "start": "NODE_NO_WARNINGS=1 node dist/scripts/dev.js"
+  },
+  "devDependencies": {
+    "typescript": "5.7.3",
+    "@types/node": "22.10.5"
+  }
+}

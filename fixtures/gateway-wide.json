@@ -1,0 +1,14 @@
+{
+  "listenPort": 18082,
+  "maxProcesses": 8,
+  "defaultVersion": "v1",
+  "replicas": [
+    { "id": "r1", "groups": ["api", "web"], "version": "v1" },
+    { "id": "r2", "groups": ["api"], "version": "v1" },
+    { "id": "r3", "groups": ["api", "web"], "version": "v1" },
+    { "id": "r4", "groups": ["web"], "version": "v1" },
+    { "id": "r5", "groups": ["api"], "version": "v1" },
+    { "id": "r6", "groups": ["web"], "version": "v1" }
+  ],
+  "timing": { "startDelayMs": 250, "drainDelayMs": 300, "readyTimeoutMs": 5000 }
+}
