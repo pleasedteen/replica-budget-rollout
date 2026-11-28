@@ -48,8 +48,8 @@ export class GatewayClient {
     if (r.status !== 200) throw new Error(`gateway audit/clear failed: ${JSON.stringify(r.body)}`);
   }
 
-  async setLimit(value: number): Promise<{ ok: boolean; status: number; body: any }> {
-    const r = await this.call('POST', '/limit', { value });
+  async setLimit(value: number, token?: string): Promise<{ ok: boolean; status: number; body: any }> {
+    const r = await this.call('POST', '/limit', token ? { value, token } : { value });
     return { ok: r.status === 200, status: r.status, body: r.body };
   }
 

@@ -68,6 +68,7 @@ interface FixtureOptions {
   maxProcesses?: number;
   startDelayMs?: number;
   drainDelayMs?: number;
+  spawnHoldMs?: number;
   crashes?: Array<{ replicaId: string; version: string; times: number; reason?: string }>;
   delays?: Array<{ replicaId?: string; version?: string; startDelayMs?: number; drainDelayMs?: number }>;
 }
@@ -98,6 +99,7 @@ async function startGateway(opts: FixtureOptions): Promise<RunningGateway> {
       startDelayMs: opts.startDelayMs ?? 70,
       drainDelayMs: opts.drainDelayMs ?? 120,
       readyTimeoutMs: 4000,
+      spawnHoldMs: opts.spawnHoldMs ?? 0,
     },
     fixtures: {
       crashes: opts.crashes ?? [],
@@ -182,6 +184,7 @@ async function startGatewayIn(
       startDelayMs: opts.startDelayMs ?? 70,
       drainDelayMs: opts.drainDelayMs ?? 120,
       readyTimeoutMs: 4000,
+      spawnHoldMs: opts.spawnHoldMs ?? 0,
     },
     fixtures: { crashes: opts.crashes ?? [], delays: opts.delays ?? [] },
   };
@@ -855,6 +858,210 @@ test('limits', 'pre-started members fill the limit so a swap must wait or pause,
   assert.equal(engine.status(seq)!.release.status, 'completed');
   for (const v of Object.values((await observe(ctx)).versions)) assert.equal(v, 'vZ');
   void b;
+  await assertNoViolations(ctx);
+  store.close();
+});
+
+test('limits', 'resume lowering counts granted-but-uncreated slots and keeps the old limit when refused', { replicas: REPLICAS, spawnHoldMs: 350, drainDelayMs: 800 }, async (ctx) => {
+  await eventually('boot ready', async () => {
+    const s = await ctx.snapshot();
+    return s.processCount === 4 && s.replicas.every((r: any) => r.serving) ? s : null;
+  });
+  const store = ctx.newStore();
+  const engine = ctx.newEngine(store);
+  // A paused release at limit 6 (paused by the operator, e.g. to change the cap
+  // after observing pressure).
+  const seq = store.createRelease({
+    targetVersion: 'vL',
+    batchSize: 1,
+    groupMins: { api: 2, web: 2 },
+    maxProcesses: 6,
+    maxAttempts: 2,
+    orderedReplicas: [
+      { replicaId: 'r1', baselineVersion: 'v1', batchNo: 0, orderNo: 0 },
+      { replicaId: 'r2', baselineVersion: 'v1', batchNo: 1, orderNo: 1 },
+      { replicaId: 'r3', baselineVersion: 'v1', batchNo: 2, orderNo: 2 },
+      { replicaId: 'r4', baselineVersion: 'v1', batchNo: 3, orderNo: 3 },
+    ],
+  });
+  store.updateRelease(seq, { status: 'paused', pauseReason: 'paused by operator', operatorPaused: true });
+  assert.equal((await ctx.gw.setLimit(6)).ok, true);
+
+  // A start is granted (the slot is reserved) but its child is held for 350ms.
+  // The 4 live boot members plus this granted slot already commit 5 slots, so
+  // lowering to 4 must be refused even though only 4 processes exist yet.
+  const pendingStart = ctx.gw.startMember('r1', 'v8');
+  await eventually('the start slot to be granted', async () => {
+    const s: any = await ctx.snapshot();
+    return s.reservedProcessCount === 1 ? s : null;
+  });
+  await assert.rejects(
+    engine.resume(seq, { maxProcesses: 4 }),
+    /below the 5 processes currently live/i,
+    'a granted-but-not-yet-created slot must count against a lowering',
+  );
+  const st = engine.status(seq)!;
+  assert.equal(st.release.status, 'paused', 'a refused lowering keeps the release paused');
+  assert.equal(st.release.maxProcesses, 6, 'a refused lowering keeps the original limit');
+  assert.equal(st.release.pendingLimit, null, 'the refused intent is not left dangling');
+  assert.equal((await ctx.snapshot()).effectiveMaxProcesses, 6, 'the gateway still enforces the old limit');
+
+  // The granted start still completes normally.
+  const started = await pendingStart;
+  assert.equal(started.ok, true, started.error);
+  await eventually('granted member ready', async () => {
+    const s = await ctx.snapshot();
+    const m = s.replicas.find((r: any) => r.replicaId === 'r1').members.find((x: any) => x.memberId === started.member!.memberId);
+    return m?.state === 'ready' ? m : null;
+  }, 4000);
+  // Swap it in: the old member is still draining, so old+new both occupy slots
+  // while the replica counts once for its groups.
+  await ctx.gw.activate('r1', started.member!.memberId);
+  const overlap = await ctx.snapshot();
+  const r1 = overlap.replicas.find((r: any) => r.replicaId === 'r1');
+  assert.equal(r1.members.filter((m: any) => m.countsTowardLimit).length, 2, 'old+new members both counted');
+  assert.equal(overlap.groups.api.replicaIds.filter((id: string) => id === 'r1').length, 1, 'r1 counts once for api');
+  assert.equal(overlap.processCount, 5, 'four serving replicas, one old member draining');
+  // Wait until the old member has actually exited so the count drops to 4.
+  await drainAll(ctx);
+  assert.equal((await ctx.snapshot()).processCount, 4, 'the old member exited');
+  // Now 4 is feasible; an operator lowering to 4 is accepted and recorded.
+  await engine.resume(seq, { maxProcesses: 4 });
+  assert.equal(engine.status(seq)!.release.maxProcesses, 4, 'the accepted lower limit is recorded');
+  assert.equal((await ctx.snapshot()).effectiveMaxProcesses, 4);
+  await assertNoViolations(ctx);
+  store.close();
+});
+
+test('limits', 'a lower limit accepted after the pause lets the same round finish', { replicas: REPLICAS }, async (ctx) => {
+  await eventually('boot ready', async () => {
+    const s = await ctx.snapshot();
+    return s.processCount === 4 && s.replicas.every((r: any) => r.serving) ? s : null;
+  });
+  const store = ctx.newStore();
+  const engine = ctx.newEngine(store);
+  const seq = await engine.start({
+    targetVersion: 'vM',
+    batchSize: 1,
+    groupMins: { api: 3, web: 1 },
+    maxProcesses: 4, // == replica count: a swap needs a spare slot
+    maxAttempts: 2,
+  });
+  assert.equal(engine.status(seq)!.release.status, 'paused');
+  assert.equal(engine.status(seq)!.release.maxProcesses, 4);
+
+  // Impossible requests are refused up front and change nothing.
+  await assert.rejects(engine.resume(seq, { maxProcesses: 99 }), /hard maximum/i);
+  await assert.rejects(engine.resume(seq, { maxProcesses: 3 }), /below the 4 processes/i);
+  assert.equal(engine.status(seq)!.release.status, 'paused');
+  assert.equal(engine.status(seq)!.release.maxProcesses, 4);
+  assert.equal(engine.status(seq)!.release.pendingLimit, null);
+
+  // A lowering that the gateway actually accepts (5 >= 4 live) is recorded and
+  // the same round continues; subsequent starts ask for the new limit.
+  await engine.resume(seq, { maxProcesses: 5 });
+  const after = engine.status(seq)!;
+  assert.equal(after.release.maxProcesses, 5, 'the accepted lower limit is recorded');
+  assert.equal(after.release.pendingLimit, null, 'an accepted change leaves nothing pending');
+  // Same round, not a new release; it either finished or paused again on the new
+  // cap, and in every case the recorded limit is the accepted one.
+  assert.equal(store.listReleases().length, 1, 'resume must not create a new release');
+  if (after.release.status === 'paused') {
+    assert.equal((await ctx.snapshot()).effectiveMaxProcesses, 5);
+  }
+  await assertNoViolations(ctx);
+  store.close();
+});
+
+test('takeover', 'a control killed between an accepted limit change and its reply confirms its own change and continues', { replicas: REPLICAS }, async (ctx) => {
+  await eventually('boot ready', async () => {
+    const s = await ctx.snapshot();
+    return s.processCount === 4 && s.replicas.every((r: any) => r.serving) ? s : null;
+  });
+  const store = ctx.newStore();
+  const engine = ctx.newEngine(store);
+  const seq = await engine.start({
+    targetVersion: 'vT',
+    batchSize: 1,
+    groupMins: { api: 3, web: 1 },
+    maxProcesses: 4, // == replica count: the release is limit-bound and pauses
+    maxAttempts: 2,
+  });
+  assert.equal(engine.status(seq)!.release.status, 'paused');
+  assert.equal(engine.status(seq)!.release.maxProcesses, 4);
+  // Simulate the dead control's exact in-flight intent: the gateway accepted
+  // this token, but the reply never reached the control.
+  const token = 'lim-takeover-test';
+  const applied = await ctx.gw.setLimit(6, token);
+  assert.equal(applied.ok, true, JSON.stringify(applied.body));
+  assert.equal(applied.body.token, token);
+  store.updateRelease(seq, {
+    pendingLimit: { value: 6, token, requestedAt: new Date().toISOString() },
+  });
+  store.forceLease('dead-control', 0);
+  const taker = ctx.newEngine(store);
+  // Before takeover, a plain `resume` must not silently flip to running while
+  // the intent is unresolved.
+  await assert.rejects(taker.resume(seq), /unconfirmed process limit change/i);
+  assert.equal(store.getRelease(seq)!.status, 'paused');
+  const res = await taker.takeover();
+  assert.equal(res.seq, seq);
+  assert.equal(res.done, true, `takeover should finish the release, got ${res.status}`);
+  assert.equal(store.getRelease(seq)!.status, 'completed');
+  assert.equal(store.getRelease(seq)!.maxProcesses, 6, 'the applied new limit must be recorded');
+  assert.equal(store.getRelease(seq)!.pendingLimit, null);
+  assert.ok(
+    store.listEvents({ releaseSeq: seq, limit: 500 }).some((e) => e.kind === 'release_limit_confirmed'),
+    'the confirmation must be recorded',
+  );
+  for (const v of Object.values((await observe(ctx)).versions)) assert.equal(v, 'vT');
+  await assertNoViolations(ctx);
+  store.close();
+});
+
+test('takeover', 'a control killed mid-lowering stays paused when another request set the same value', { replicas: REPLICAS }, async (ctx) => {
+  await eventually('boot ready', async () => {
+    const s = await ctx.snapshot();
+    return s.processCount === 4 && s.replicas.every((r: any) => r.serving) ? s : null;
+  });
+  const store = ctx.newStore();
+  const engine = ctx.newEngine(store);
+  // paused at 4 (limit-bound)
+  const seq = await engine.start({
+    targetVersion: 'vU',
+    batchSize: 1,
+    groupMins: { api: 3, web: 1 },
+    maxProcesses: 4,
+    maxAttempts: 2,
+  });
+  assert.equal(engine.status(seq)!.release.status, 'paused');
+  assert.equal(engine.status(seq)!.release.maxProcesses, 4);
+  // Dead control's intent: it asked the gateway for 5 but died before sending
+  // (or the request never landed), so no accepted entry carries its token.
+  store.updateRelease(seq, {
+    pendingLimit: { value: 5, token: 'lim-refused-ours', requestedAt: new Date().toISOString() },
+  });
+  // A *different* request then sets 5 with another token and is accepted.
+  const other = await ctx.gw.setLimit(5, 'lim-other-request');
+  assert.equal(other.ok, true, JSON.stringify(other.body));
+  assert.equal((await ctx.snapshot()).effectiveMaxProcesses, 5, 'the gateway now enforces 5');
+  store.forceLease('dead-control', 0);
+  const taker = ctx.newEngine(store);
+  const res = await taker.takeover();
+  assert.equal(res.seq, seq);
+  const after = store.getRelease(seq)!;
+  assert.equal(after.status, 'paused', 'an unconfirmed lowering keeps the release paused');
+  assert.equal(after.maxProcesses, 4, 'the old limit is retained');
+  assert.equal(after.pendingLimit, null);
+  assert.ok(
+    store.listEvents({ releaseSeq: seq, limit: 500 }).some((e) => e.kind === 'release_limit_not_confirmed'),
+    'the rejection must be recorded',
+  );
+  await assertNoViolations(ctx);
+  // The operator can still resume the same round with a limit they choose.
+  await taker.resume(seq, { maxProcesses: 6 });
+  assert.equal(store.getRelease(seq)!.status, 'completed', 'resume continues the same round');
+  for (const v of Object.values((await observe(ctx)).versions)) assert.equal(v, 'vU');
   await assertNoViolations(ctx);
   store.close();
 });

@@ -25,7 +25,7 @@ import {
   StartMemberResult,
   RequestResult,
 } from './types';
-import { freePort, httpJson, nowIso, randomId, flagString, parseArgs } from './util';
+import { freePort, httpJson, nowIso, randomId, flagString, parseArgs, sleep } from './util';
 
 interface Member {
   memberId: string;
@@ -89,6 +89,9 @@ interface ConfigDefaults {
    *  gateway heals it itself (the control normally finishes in milliseconds;
    *  this only matters if the control dies mid-cold-swap). */
   coldSwapGraceMs: number;
+  /** Fault-injection: hold a granted process slot before the child is created,
+   *  widening the window in which "granted but not yet created" is observable. */
+  spawnHoldMs: number;
 }
 
 export class Gateway {
@@ -125,6 +128,14 @@ export class Gateway {
   private logRing: Array<{ id: number; ts: string; kind: string; message: string; details?: unknown }> = [];
   private logRingSeq = 0;
   private logRingCap = 2000;
+  /** Last accepted process-limit changes, newest last, each with the token the
+   *  requesting control supplied (if any) and its boot id. Lets a restarted
+   *  control confirm that *its* request was the one applied, even when another
+   *  request set the same value, and survives a gateway restart within the same
+   *  state directory. */
+  private limitHistory: Array<{ bootId: string; value: number; token: string | null; ts: string }> = [];
+  private limitHistoryCap = 50;
+  private limitHistoryPath = '';
 
   constructor(config: GatewayConfig, logSink?: (kind: string, message: string, details?: unknown) => void) {
     this.stateDir = config.stateDir;
@@ -135,6 +146,7 @@ export class Gateway {
       drainDelayMs: config.timing?.drainDelayMs ?? 80,
       readyTimeoutMs: config.timing?.readyTimeoutMs ?? 5000,
       coldSwapGraceMs: config.timing?.coldSwapGraceMs ?? 1500,
+      spawnHoldMs: config.timing?.spawnHoldMs ?? 0,
     };
     this.logSink = logSink ?? (() => {});
     this.delayFixtures = config.fixtures?.delays ?? [];
@@ -176,6 +188,25 @@ export class Gateway {
     // before. The config file only supplies a replica's *initial* version; after
     // that, releases own the version and it must survive a gateway restart.
     this.desiredStatePath = path.join(this.stateDir, 'desired-versions.json');
+    this.limitHistoryPath = path.join(this.stateDir, 'limit-history.json');
+    try {
+      if (fs.existsSync(this.limitHistoryPath)) {
+        const loaded = JSON.parse(fs.readFileSync(this.limitHistoryPath, 'utf8'));
+        if (Array.isArray(loaded)) {
+          this.limitHistory = loaded
+            .filter((e: any) => typeof e?.value === 'number')
+            .map((e: any) => ({
+              bootId: String(e.bootId ?? ''),
+              value: Number(e.value),
+              token: typeof e.token === 'string' ? e.token : null,
+              ts: String(e.ts ?? ''),
+            }))
+            .slice(-this.limitHistoryCap);
+        }
+      }
+    } catch (err) {
+      this.log('limit_history_load_failed', `could not read ${this.limitHistoryPath}: ${(err as Error).message}`);
+    }
     try {
       if (fs.existsSync(this.desiredStatePath)) {
         const saved = JSON.parse(fs.readFileSync(this.desiredStatePath, 'utf8')) as Record<string, string>;
@@ -273,6 +304,20 @@ export class Gateway {
     return { total: this.logRingSeq, logs: rows.slice(-limit) };
   }
 
+  private recordLimitChange(value: number, token: string | null): void {
+    this.limitHistory.push({ bootId: this.bootId, value, token, ts: nowIso() });
+    if (this.limitHistory.length > this.limitHistoryCap) {
+      this.limitHistory.splice(0, this.limitHistory.length - this.limitHistoryCap);
+    }
+    try {
+      const tmp = this.limitHistoryPath + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(this.limitHistory, null, 2));
+      fs.renameSync(tmp, this.limitHistoryPath);
+    } catch (err) {
+      this.log('limit_history_save_failed', `could not persist accepted limit changes: ${(err as Error).message}`);
+    }
+  }
+
   // ---------------------------------------------------------------- process limit
 
   private liveProcessCount(): number {
@@ -334,6 +379,10 @@ export class Gateway {
     }
     this.reserved++;
     try {
+      // Fault-injection window: the slot is granted and counted, but the child
+      // process does not exist yet. A concurrent limit lowering must still see
+      // this slot as taken.
+      if (this.defaults.spawnHoldMs > 0) await sleep(this.defaults.spawnHoldMs);
       const port = await freePort();
       const memberId = `${rep.id}@${version}#${++this.memberSeq}`;
       const delays = this.delayFor(rep.id, version);
@@ -962,8 +1011,10 @@ export class Gateway {
       now: nowIso(),
       pid: process.pid,
       processCount: this.liveProcessCount(),
+      reservedProcessCount: this.reserved,
       effectiveMaxProcesses: this.effectiveMaxProcesses,
       hardMaxProcesses: this.hardMaxProcesses,
+      limitHistory: [...this.limitHistory],
       replicas,
       groups: this.buildGroups(),
       servingVersions,
@@ -1136,29 +1187,44 @@ export class Gateway {
       if (method === 'POST' && p === '/limit') {
         const body = await this.readBody(req);
         const value = Number(body.value);
+        if (body.token !== undefined && (typeof body.token !== 'string' || !body.token)) {
+          throw new Error('token must be a non-empty string when supplied');
+        }
+        const token = typeof body.token === 'string' ? body.token : null;
+        // "Live" here includes slots already granted but not yet spawned: a
+        // lowering must not race with an accepted start request that is about
+        // to create a process.
         const live = this.liveProcessCount();
+        const counted = this.countedProcessCount();
         if (!Number.isInteger(value) || value < 1) throw new Error('limit must be a positive integer');
         if (value > this.hardMaxProcesses) {
           this.sendJson(res, 409, {
             error: `limit ${value} exceeds gateway hard maximum ${this.hardMaxProcesses}`,
             code: 'above_hard_max',
-            processCount: live,
+            processCount: counted,
             hardMaxProcesses: this.hardMaxProcesses,
           });
           return;
         }
-        if (value < live) {
+        if (value < counted) {
           this.sendJson(res, 409, {
-            error: `limit ${value} is below the ${live} live processes (starting/ready/draining)`,
+            error:
+              `limit ${value} is below the ${counted} live/starting processes ` +
+              `(starting/ready/draining plus granted-but-not-yet-created)`,
             code: 'below_live',
-            processCount: live,
+            processCount: counted,
             hardMaxProcesses: this.hardMaxProcesses,
           });
           return;
         }
         this.effectiveMaxProcesses = value;
-        this.log('limit_changed', `process limit set to ${value}`, { limit: value, processCount: live });
-        this.sendJson(res, 200, { ok: true, limit: value, processCount: live, hardMaxProcesses: this.hardMaxProcesses });
+        this.recordLimitChange(value, token);
+        this.log('limit_changed', `process limit set to ${value}`, {
+          limit: value,
+          processCount: live,
+          token,
+        });
+        this.sendJson(res, 200, { ok: true, limit: value, processCount: live, hardMaxProcesses: this.hardMaxProcesses, token });
         return;
       }
       if (method === 'GET' && p === '/ps') {

@@ -10,6 +10,7 @@ import * as path from 'node:path';
 import * as fs from 'node:fs';
 import {
   GroupMins,
+  PendingLimitChange,
   ProgressRow,
   ProgressState,
   ReleasePhase,
@@ -29,6 +30,7 @@ CREATE TABLE IF NOT EXISTS releases (
   group_mins TEXT NOT NULL,
   max_processes INTEGER NOT NULL,
   max_attempts INTEGER NOT NULL,
+  pending_limit TEXT,
   phase TEXT NOT NULL,
   status TEXT NOT NULL,
   operator_paused INTEGER NOT NULL DEFAULT 0,
@@ -76,6 +78,17 @@ CREATE INDEX IF NOT EXISTS idx_events_release ON events(release_seq, id);
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 `;
 
+function parsePendingLimit(raw: string | null): PendingLimitChange | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as PendingLimitChange;
+    if (typeof parsed.value !== 'number' || typeof parsed.token !== 'string') return null;
+    return { value: parsed.value, token: parsed.token, requestedAt: String(parsed.requestedAt ?? '') };
+  } catch {
+    return null;
+  }
+}
+
 function parseRelease(r: Raw): ReleaseRow {
   return {
     seq: Number(r.seq),
@@ -83,6 +96,7 @@ function parseRelease(r: Raw): ReleaseRow {
     batchSize: Number(r.batch_size),
     groupMins: JSON.parse(r.group_mins) as GroupMins,
     maxProcesses: Number(r.max_processes),
+    pendingLimit: parsePendingLimit(r.pending_limit ?? null),
     maxAttempts: Number(r.max_attempts),
     baseline: {},
     phase: r.phase as ReleasePhase,
@@ -137,6 +151,12 @@ export class Store {
     this.db.exec('PRAGMA busy_timeout=5000;');
     this.db.exec('PRAGMA synchronous=NORMAL;');
     this.db.exec(SCHEMA);
+    // Databases created by earlier versions predate `pending_limit`; add it in
+    // place instead of requiring a fresh state dir.
+    const cols = this.db.prepare('PRAGMA table_info(releases)').all() as Raw[];
+    if (!cols.some((c) => String(c.name) === 'pending_limit')) {
+      this.db.exec('ALTER TABLE releases ADD COLUMN pending_limit TEXT');
+    }
     const hasLease = this.db.prepare('SELECT COUNT(*) AS n FROM control_lease').get() as Raw;
     if (Number(hasLease.n) === 0) {
       this.db.prepare('INSERT INTO control_lease(id, owner, expires_at) VALUES (1, ?, 0)').run('');
@@ -257,6 +277,7 @@ export class Store {
       blocker: string | null;
       finishedAt: string | null;
       maxProcesses: number;
+      pendingLimit: PendingLimitChange | null;
     }>,
   ): void {
     const sets: string[] = ['updated_at=?'];
@@ -269,11 +290,14 @@ export class Store {
       blocker: 'blocker',
       finishedAt: 'finished_at',
       maxProcesses: 'max_processes',
+      pendingLimit: 'pending_limit',
     };
     for (const [k, v] of Object.entries(patch)) {
       if (v === undefined) continue;
       sets.push(`${map[k]}=?`);
-      vals.push(typeof v === 'boolean' ? (v ? 1 : 0) : (v as string | number | null));
+      vals.push(
+        k === 'pendingLimit' ? (v === null ? null : JSON.stringify(v)) : typeof v === 'boolean' ? (v ? 1 : 0) : (v as string | number | null),
+      );
     }
     vals.push(seq);
     this.db.prepare(`UPDATE releases SET ${sets.join(', ')} WHERE seq=?`).run(...vals);

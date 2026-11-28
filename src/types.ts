@@ -61,12 +61,27 @@ export interface ProgressRow {
   updatedAt: string;
 }
 
+/**
+ * A limit change that was persisted before the gateway was asked, so a control
+ * that dies between "gateway accepted" and "reply received" can be resolved by
+ * its successor. `token` is echoed by the gateway with the accepted change and
+ * identifies *this* request even if another request happens to set the same
+ * value.
+ */
+export interface PendingLimitChange {
+  value: number;
+  token: string;
+  requestedAt: string;
+}
+
 export interface ReleaseRow {
   seq: number;
   targetVersion: string;
   batchSize: number;
   groupMins: GroupMins;
   maxProcesses: number;
+  /** Set while a `resume --max-processes` change is unconfirmed. */
+  pendingLimit: PendingLimitChange | null;
   maxAttempts: number;
   /** replicaId -> active version at the moment the release started. */
   baseline: Record<string, string>;
@@ -147,8 +162,12 @@ export interface GatewaySnapshot {
   now: string;
   pid: number;
   processCount: number;
+  /** Slots granted to a start request but whose child is not created yet. */
+  reservedProcessCount: number;
   effectiveMaxProcesses: number;
   hardMaxProcesses: number;
+  /** Accepted process-limit changes, newest last. */
+  limitHistory: Array<{ bootId: string; value: number; token: string | null; ts: string }>;
   replicas: ReplicaSnapshot[];
   groups: Record<string, GroupSnapshot>;
   servingVersions: string[];
@@ -183,6 +202,8 @@ export interface GatewayConfig {
     drainDelayMs?: number;
     readyTimeoutMs?: number;
     coldSwapGraceMs?: number;
+    /** Fault-injection: hold a granted process slot before spawning the child. */
+    spawnHoldMs?: number;
   };
   fixtures?: {
     /** Fail the first `times` starts of replicaId@version before it becomes ready. */

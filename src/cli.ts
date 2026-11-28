@@ -153,6 +153,11 @@ function printRelease(rel: ReleaseRow): void {
   );
   if (rel.pauseReason) console.log(`${paint(C.yellow, 'pause reason:')} ${rel.pauseReason}`);
   if (rel.blocker && rel.blocker !== rel.pauseReason) console.log(`${paint(C.red, 'blocker:')} ${rel.blocker}`);
+  if (rel.pendingLimit) {
+    console.log(
+      `${paint(C.yellow, 'pending limit change:')} -> ${rel.pendingLimit.value} (awaiting gateway confirmation; run takeover)`,
+    );
+  }
   const mins = Object.entries(rel.groupMins)
     .map(([g, m]) => `${g}>=${m}`)
     .join(', ');
@@ -415,12 +420,20 @@ async function main(): Promise<void> {
         return;
       }
       case 'resume': {
-        await withLease(ctx, async () => {
-          const seq = await ctx.engine.resume(flagNumber(flags, 'release'), {
-            maxProcesses: flagNumber(flags, 'max-processes'),
-          });
-          await printStatus(ctx, seq);
-        }, { waitMs: 10_000 });
+        try {
+          await withLease(ctx, async () => {
+            const seq = await ctx.engine.resume(flagNumber(flags, 'release'), {
+              maxProcesses: flagNumber(flags, 'max-processes'),
+            });
+            await printStatus(ctx, seq);
+          }, { waitMs: 10_000 });
+        } catch (err) {
+          // Show the untouched release (old limit, still paused) next to the
+          // readable reason, then fail with a non-zero exit code.
+          const seq = flagNumber(flags, 'release');
+          if (ctx.engine.status(seq)?.release.status === 'paused') await printStatus(ctx, seq);
+          throw err;
+        }
         return;
       }
       case 'retry': {

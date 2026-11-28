@@ -28,12 +28,13 @@ import { Store } from './store';
 import {
   GatewaySnapshot,
   GroupMins,
+  PendingLimitChange,
   ProgressRow,
   ReleaseRow,
   ReleaseStartInput,
   ReleaseStatus,
 } from './types';
-import { nowIso } from './util';
+import { nowIso, randomId } from './util';
 
 const POLL_MS = 25;
 const ATTEMPT_BACKOFF_MS = 120;
@@ -158,9 +159,11 @@ export class Engine {
     if (opts.maxProcesses > snap.hardMaxProcesses) {
       throw new Error(`--max-processes ${opts.maxProcesses} exceeds the gateway hard maximum ${snap.hardMaxProcesses}`);
     }
-    if (opts.maxProcesses < snap.processCount) {
+    if (opts.maxProcesses < snap.processCount + snap.reservedProcessCount) {
+      const committed = snap.processCount + snap.reservedProcessCount;
       throw new Error(
-        `--max-processes ${opts.maxProcesses} is below the ${snap.processCount} processes currently live (starting/ready/draining)`,
+        `--max-processes ${opts.maxProcesses} is below the ${committed} processes currently live ` +
+          `(starting/ready/draining, plus slots granted but not yet created)`,
       );
     }
     const limitRes = await this.gateway.setLimit(opts.maxProcesses);
@@ -210,9 +213,19 @@ export class Engine {
     }
     await this.reconcile(active.seq);
     const after = this.store.getRelease(active.seq)!;
+    // A limit change may have been in flight when the previous control died.
+    // Confirm that *our* request was accepted before doing anything with the
+    // new value; unconfirmed changes keep the old limit and the pause.
+    const snap = await this.gateway.snapshot();
+    const limitState = await this.resolvePendingLimit(after, snap);
     // Continue running releases, and transiency-paused ones (e.g. a process
-    // limit block) — but not releases the operator explicitly paused.
-    if (after.status === 'running' || (after.status === 'paused' && !after.operatorPaused)) {
+    // limit block) — but not releases the operator explicitly paused, nor a
+    // release whose limit change could not be confirmed.
+    if (limitState === 'rejected') {
+      this.event('takeover_held', `release #${active.seq} stays paused: process limit change was not confirmed`, {
+        releaseSeq: active.seq,
+      });
+    } else if (after.status === 'running' || (after.status === 'paused' && !after.operatorPaused)) {
       if (after.status === 'paused') {
         this.store.updateRelease(active.seq, { status: 'running', pauseReason: null, blocker: null });
         this.event('takeover_resume', `release #${active.seq} was transiently paused; resuming after takeover`, {
@@ -333,6 +346,16 @@ export class Engine {
     if (rel.status === 'paused') return { done: false, paused: rel.pauseReason ?? 'paused' };
 
     const snap = await this.gateway.snapshot();
+    // A process-limit change must be confirmed by the gateway before any tick
+    // uses the new value. While it is unconfirmed, the release stays paused
+    // (takeover resolves it; an operator can `resume` without a limit change).
+    if (rel.pendingLimit) {
+      return this.pauseWith(
+        seq,
+        `process limit change to ${rel.pendingLimit.value} is awaiting confirmation; run "takeover" to reconcile it`,
+        true,
+      );
+    }
     // The limit is a property of the release; re-assert it only when the
     // gateway is not already enforcing the right value (it is idempotent, but
     // this saves a round-trip per tick).
@@ -879,13 +902,34 @@ export class Engine {
     const rel = seq ? this.store.getRelease(seq) : this.store.getLatestRelease();
     if (!rel) throw new Error('no release to resume');
     if (rel.status !== 'paused') throw new Error(`release #${rel.seq} is ${rel.status}, not paused`);
+    if (rel.pendingLimit) {
+      throw new Error(
+        `release #${rel.seq} has an unconfirmed process limit change to ${rel.pendingLimit.value}; ` +
+          `run "takeover" to reconcile it with the gateway before resuming`,
+      );
+    }
     if (opts.maxProcesses !== undefined) {
       if (!Number.isInteger(opts.maxProcesses) || opts.maxProcesses < 1) throw new Error('--max-processes must be >= 1');
-      this.store.updateRelease(rel.seq, { maxProcesses: opts.maxProcesses });
-      this.event('release_limit_changed', `release #${rel.seq} process limit -> ${opts.maxProcesses}`, {
-        releaseSeq: rel.seq,
-        details: { maxProcesses: opts.maxProcesses },
-      });
+      // Reject an impossible request up front so the paused release is left
+      // exactly as it was (old limit, old pause reason).
+      const snap = await this.gateway.snapshot();
+      if (opts.maxProcesses > snap.hardMaxProcesses) {
+        throw new Error(
+          `--max-processes ${opts.maxProcesses} exceeds the gateway hard maximum ${snap.hardMaxProcesses}; ` +
+            `release #${rel.seq} keeps its limit ${rel.maxProcesses} and stays paused`,
+        );
+      }
+      if (opts.maxProcesses < snap.processCount + snap.reservedProcessCount) {
+        const committed = snap.processCount + snap.reservedProcessCount;
+        throw new Error(
+          `--max-processes ${opts.maxProcesses} is below the ${committed} processes currently live ` +
+            `(starting/ready/draining, plus slots granted but not yet created); ` +
+            `release #${rel.seq} keeps its limit ${rel.maxProcesses} and stays paused`,
+        );
+      }
+      // Ask the gateway first. The release keeps its old limit and stays
+      // paused unless the gateway explicitly accepts this exact request.
+      await this.requestLimitChange(rel, opts.maxProcesses);
     }
     this.store.updateRelease(rel.seq, {
       status: 'running',
@@ -896,6 +940,95 @@ export class Engine {
     this.event('release_resumed', `release #${rel.seq} resumed`, { releaseSeq: rel.seq });
     await this.drive(rel.seq);
     return rel.seq;
+  }
+
+  /**
+   * Request a process-limit change for a release. The intent (value + random
+   * token) is persisted as `pendingLimit` *before* the gateway is called. If the
+   * control dies between the gateway accepting and the reply arriving, the
+   * successor resolves the intent against the gateway's accepted-change history
+   * (see `resolvePendingLimit`). If the gateway refuses, the release keeps its
+   * previous limit and stays paused with a readable reason.
+   */
+  private async requestLimitChange(rel: ReleaseRow, value: number): Promise<void> {
+    const pending: PendingLimitChange = { value, token: randomId('lim'), requestedAt: nowIso() };
+    this.store.updateRelease(rel.seq, { pendingLimit: pending });
+    let res: { ok: boolean; status: number; body: any };
+    try {
+      res = await this.gateway.setLimit(value, pending.token);
+    } catch (err) {
+      const msg = `could not confirm process limit ${value} with the gateway: ${(err as Error).message}`;
+      // The request may or may not have been applied; leave the intent in place
+      // so a takeover can resolve it rather than guessing.
+      this.store.updateRelease(rel.seq, {
+        status: 'paused',
+        pauseReason: msg,
+        blocker: msg,
+        operatorPaused: false,
+      });
+      this.event('release_limit_rejected', msg, { releaseSeq: rel.seq, details: { maxProcesses: value } });
+      throw new Error(msg);
+    }
+    if (res.ok && res.body?.token === pending.token) {
+      this.store.updateRelease(rel.seq, { maxProcesses: value, pendingLimit: null });
+      this.event('release_limit_changed', `release #${rel.seq} process limit -> ${value}`, {
+        releaseSeq: rel.seq,
+        details: { maxProcesses: value, confirmedBy: 'gateway' },
+      });
+      return;
+    }
+    const reason = res.body?.error ?? 'gateway did not confirm the change';
+    this.store.updateRelease(rel.seq, {
+      maxProcesses: rel.maxProcesses,
+      pendingLimit: null,
+      status: 'paused',
+      pauseReason: reason,
+      blocker: reason,
+      operatorPaused: false,
+    });
+    this.event('release_limit_rejected', `release #${rel.seq} keeps its process limit ${rel.maxProcesses}: ${reason}`, {
+      releaseSeq: rel.seq,
+      details: { requested: value, kept: rel.maxProcesses, gateway: res.body },
+    });
+    throw new Error(`release #${rel.seq} keeps its process limit ${rel.maxProcesses}; gateway refused ${value}: ${reason}`);
+  }
+
+  /**
+   * Resolve a `pendingLimit` intent left by a dead control.
+   *  - Accepted: the gateway's accepted-change history holds an entry carrying
+   *    this request's token. Adopt the new limit and keep the same round. A
+   *    different request that merely set the same value carries a different
+   *    token and does not confirm ours.
+   *  - Not accepted: keep the previous limit and leave the release paused.
+   */
+  async resolvePendingLimit(rel: ReleaseRow, snap: GatewaySnapshot): Promise<'accepted' | 'rejected' | 'none'> {
+    const pending = rel.pendingLimit;
+    if (!pending) return 'none';
+    const accepted = snap.limitHistory.some((h) => h.token !== null && h.token === pending.token);
+    const applied = snap.effectiveMaxProcesses === pending.value;
+    if (accepted) {
+      this.store.updateRelease(rel.seq, { maxProcesses: pending.value, pendingLimit: null });
+      this.event(
+        'release_limit_confirmed',
+        `confirmed process limit ${pending.value} for release #${rel.seq} after control restart`,
+        { releaseSeq: rel.seq, details: { maxProcesses: pending.value, token: pending.token, applied } },
+      );
+      return 'accepted';
+    }
+    // The gateway never accepted our request. Do not let a coincidentally equal
+    // effective limit (set by someone else) stand in for it.
+    this.store.updateRelease(rel.seq, {
+      pendingLimit: null,
+      pauseReason: `process limit change to ${pending.value} was not confirmed by the gateway; kept ${rel.maxProcesses} and paused`,
+      blocker: `unconfirmed process limit change to ${pending.value}`,
+      operatorPaused: false,
+    });
+    this.event(
+      'release_limit_not_confirmed',
+      `process limit change to ${pending.value} was not accepted; release #${rel.seq} keeps ${rel.maxProcesses}`,
+      { releaseSeq: rel.seq, details: { requested: pending.value, kept: rel.maxProcesses, applied } },
+    );
+    return 'rejected';
   }
 
   /** Reset failed replicas' attempts so the next tick retries them. */
